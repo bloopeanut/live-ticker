@@ -50,7 +50,10 @@ function clock(periods, plen, ot, factor, breaks) {
 var SOCCER = { kind: "soccer" };
 // key, label, sport group, ESPN path, groups, time model, priority (fast poll)
 var LEAGUES = [
-  ["ncaaf", "NCAAF", "cfb", "football/college-football", [80, 81], clock(4, 15, 0, 3.1, {2: 20}), true],
+  ["ncaaf", "FBS", "cfb", "football/college-football", [80], clock(4, 15, 0, 3.1, {2: 20}), true],
+  ["fcs", "FCS", "fcs", "football/college-football", [81], clock(4, 15, 0, 3.1, {2: 20}), true],
+  ["d2fb", "D-II FB", "d2fb", "football/college-football", [57], clock(4, 15, 0, 3.1, {2: 20}), false],
+  ["d3fb", "D-III FB", "d3fb", "football/college-football", [58], clock(4, 15, 0, 3.1, {2: 20}), false],
   ["ncaam", "NCAAM", "cbbm", "basketball/mens-college-basketball", [50], clock(2, 20, 5, 2.6, {1: 15}), true],
   ["ncaaw", "NCAAW", "cbbw", "basketball/womens-college-basketball", [50], clock(4, 10, 5, 2.6, {2: 15}), true],
   ["cbase", "NCAA BSB", "cbase", "baseball/college-baseball", null, {kind: "baseball", innings: 9, half: 10}, false],
@@ -81,7 +84,7 @@ var LEAGUES = [
 });
 var LEAGUE = {}; LEAGUES.forEach(function (l) { LEAGUE[l.key] = l; });
 
-var SPORTS = [["cfb", "COLLEGE FOOTBALL"], ["cbbm", "MEN'S COLLEGE BASKETBALL"], ["cbbw", "WOMEN'S COLLEGE BASKETBALL"],
+var SPORTS = [["cfb", "FBS FOOTBALL"], ["fcs", "FCS FOOTBALL"], ["d2fb", "DIVISION II FOOTBALL"], ["d3fb", "DIVISION III FOOTBALL"], ["cbbm", "MEN'S COLLEGE BASKETBALL"], ["cbbw", "WOMEN'S COLLEGE BASKETBALL"],
   ["cbase", "COLLEGE BASEBALL"], ["csoft", "COLLEGE SOFTBALL"], ["claxm", "MEN'S COLLEGE LACROSSE"],
   ["claxw", "WOMEN'S COLLEGE LACROSSE"], ["chkym", "MEN'S COLLEGE HOCKEY"], ["pfb", "PRO FOOTBALL"],
   ["pbb", "PRO BASKETBALL"], ["mlb", "MLB"], ["nhl", "NHL"], ["soc", "SOCCER"], ["plax", "PRO LACROSSE"]];
@@ -107,7 +110,7 @@ var enabled = {};
 (function () {
   var l = (Q.get("leagues") || "").toLowerCase();
   LEAGUES.forEach(function (lg) { enabled[lg.key] = !l; });
-  if (l === "college") ["ncaaf", "ncaam", "ncaaw"].forEach(function (k) { enabled[k] = true; });
+  if (l === "college") ["ncaaf", "fcs", "d2fb", "d3fb", "ncaam", "ncaaw"].forEach(function (k) { enabled[k] = true; });
   else if (l) l.split(",").forEach(function (k) { if (LEAGUE[k.trim()]) enabled[k.trim()] = true; });
 })();
 var SPEED_VW = parseFloat(Q.get("speed") || "70");        // like the desktop app's px/s at 1000px wide
@@ -209,7 +212,7 @@ function parseEvent(ev, lg) {
     if (bases.length === 3) bits.push("bases loaded"); else if (bases.length) bits.push("on " + bases.join(", "));
     extra = bits.join(" · ");
   }
-  return { id: lg.key + ":" + ev.id, eid: String(ev.id), league: lg.key, away: sides.away, home: sides.home,
+  return { id: lg.key + ":" + ev.id, eid: String(ev.id), gameKey: lg.path + ":" + ev.id, league: lg.key, away: sides.away, home: sides.home,
            status: statusText(detail), extra: extra, espnTv: espnChannels(comp),
            remaining: remaining(lg.model, st, sit, detail) };
 }
@@ -266,7 +269,12 @@ loadChannels();
 
 function snapshot() {
   var merged = {};
-  Object.keys(results).forEach(function (k) { results[k].forEach(function (g) { merged[g.id] = g; }); });
+  // A game between two divisions (e.g. FCS at FBS) is in both divisions' feeds:
+  // list it once, under the higher team's division.
+  Object.keys(results).forEach(function (k) { results[k].forEach(function (g) {
+    var prev = merged[g.gameKey];
+    if (!prev || LEAGUE[g.league].order < LEAGUE[prev.league].order) merged[g.gameKey] = g;
+  }); });
   return Object.keys(merged).map(function (k) { return merged[k]; })
                .sort(function (a, b) { return cmp(sortKey(a), sortKey(b)); });
 }
@@ -285,7 +293,7 @@ var MARKER = "__marker__", HEADER = "__hdr__:";
 function esc(s) { return String(s).replace(/[&<>"]/g, function (c) { return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]; }); }
 function channel(g) {
   if (!SHOW_TV) return "";
-  if ((g.league === "ncaaf" || g.league === "ncaam") && channels[g.eid]) return channels[g.eid];
+  if (["ncaaf", "fcs", "d2fb", "d3fb", "ncaam"].indexOf(g.league) >= 0 && channels[g.eid]) return channels[g.eid];
   return g.espnTv;
 }
 function gameHtml(g) {

@@ -28,7 +28,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 
 APP_NAME = "Live Ticker"
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 CONFIG_PATH = os.path.join(os.path.expanduser("~"), ".live_ticker.json")
 API = "https://site.api.espn.com/apis/site/v2/sports"
 
@@ -54,7 +54,10 @@ SOCCER = {"kind": "soccer"}
 
 LEAGUES = [
     # key       label       sport       path                                    groups    model                                            priority college color
-    ("ncaaf",  "NCAAF",     "cfb",      "football/college-football",            [80, 81], clock(4, 15, 0, 3.1, {2: 20}),                   True,  True,  "#c8541b"),
+    ("ncaaf",  "FBS",       "cfb",      "football/college-football",            [80],     clock(4, 15, 0, 3.1, {2: 20}),                   True,  True,  "#c8541b"),
+    ("fcs",    "FCS",       "fcs",      "football/college-football",            [81],     clock(4, 15, 0, 3.1, {2: 20}),                   True,  True,  "#c8541b"),
+    ("d2fb",   "D-II FB",   "d2fb",     "football/college-football",            [57],     clock(4, 15, 0, 3.1, {2: 20}),                   False, True,  "#c8541b"),
+    ("d3fb",   "D-III FB",  "d3fb",     "football/college-football",            [58],     clock(4, 15, 0, 3.1, {2: 20}),                   False, True,  "#c8541b"),
     ("ncaam",  "NCAAM",     "cbbm",      "basketball/mens-college-basketball",   [50],     clock(2, 20, 5, 2.6, {1: 15}),                   True,  True,  "#1d5fbf"),
     ("ncaaw",  "NCAAW",     "cbbw",      "basketball/womens-college-basketball", [50],     clock(4, 10, 5, 2.6, {2: 15}),                   True,  True,  "#7b3fb5"),
     ("cbase",  "NCAA BSB",  "cbase",    "baseball/college-baseball",            None,     {"kind": "baseball", "innings": 9, "half": 10},  False, True,  "#1e5a32"),
@@ -86,7 +89,10 @@ LEAGUES = [
 # sports, and men's and women's college games are separate groups (the group
 # name is only shown once, at the start of each group).
 SPORTS = [
-    ("cfb",   "COLLEGE FOOTBALL"),
+    ("cfb",   "FBS FOOTBALL"),
+    ("fcs",   "FCS FOOTBALL"),
+    ("d2fb",  "DIVISION II FOOTBALL"),
+    ("d3fb",  "DIVISION III FOOTBALL"),
     ("cbbm",  "MEN'S COLLEGE BASKETBALL"),
     ("cbbw",  "WOMEN'S COLLEGE BASKETBALL"),
     ("cbase", "COLLEGE BASEBALL"),
@@ -414,6 +420,7 @@ def parse_live_event(ev, lg):
 
     return {
         "id": "%s:%s" % (lg["key"], ev.get("id")),
+        "eid": "%s:%s" % (lg["path"], ev.get("id")),
         "league": lg["key"],
         "away": away,
         "home": home,
@@ -478,7 +485,8 @@ def scoreboard_dates():
 # College football and men's basketball channels come from Matt Sarzyniak's
 # "College Sports on TV" (mattsarzsports.com), which is more complete for
 # small-conference streams. Everything else uses ESPN's own broadcast list.
-TV_GUIDE_SPORTS = {"ncaaf": "football", "ncaam": "basketball"}
+TV_GUIDE_SPORTS = {"ncaaf": "football", "fcs": "football", "d2fb": "football", "d3fb": "football",
+                   "ncaam": "basketball"}
 TV_GUIDE_API = "https://api.mattsarzsports.com/graphql"
 TV_GUIDE_QUERY = ("query dailyTvGames($input: DailyTvGamesInput) { dailyTvGames(input: $input) "
                   "{ tvGames { visitingTeam homeTeam network timeWithOffset } } }")
@@ -566,8 +574,9 @@ class TvGuide:
         self.cache = {}            # ESPN game id -> channel text ("" = none found)
 
     def refresh(self, force=False):
-        for key, sport in TV_GUIDE_SPORTS.items():
-            if not self.cfg["enabled"].get(key, True) or not self.cfg.get("show_tv", True):
+        for sport in sorted(set(TV_GUIDE_SPORTS.values())):
+            keys = [k for k, sp in TV_GUIDE_SPORTS.items() if sp == sport]
+            if not any(self.cfg["enabled"].get(k, True) for k in keys) or not self.cfg.get("show_tv", True):
                 continue
             dates = tuple(scoreboard_dates())
             prev = self.fetched.get(sport)
@@ -584,7 +593,7 @@ class TvGuide:
                 continue
             with self.lock:
                 self.entries[sport] = rows
-                self.cache = {k: v for k, v in self.cache.items() if not k.startswith(key + ":")}
+                self.cache = {k: v for k, v in self.cache.items() if k.split(":")[0] not in keys}
             self.fetched[sport] = (dates, time.time())
 
     def _fetch(self, sport, day):
@@ -772,7 +781,11 @@ class DataHub:
             merged = {}
             for _, games in self.results.values():
                 for g in games:
-                    merged[g["id"]] = g          # dedupes FBS/FCS crossover games
+                    # A game between two divisions (e.g. FCS at FBS) is in both
+                    # divisions' feeds; list it once, under the higher division.
+                    prev = merged.get(g["eid"])
+                    if prev is None or LEAGUE[g["league"]]["order"] < LEAGUE[prev["league"]]["order"]:
+                        merged[g["eid"]] = g
             version = self.version
         games = sorted(merged.values(), key=sort_key)
         return version, games
@@ -1206,7 +1219,7 @@ class TickerApp:
 
     def _college_only(self):
         for k, v in self.v_leagues.items():
-            on = k in ("ncaaf", "ncaam", "ncaaw")
+            on = k in ("ncaaf", "fcs", "d2fb", "d3fb", "ncaam", "ncaaw")
             v.set(on)
             self.cfg["enabled"][k] = on
         self._save_soon()
@@ -1557,6 +1570,18 @@ def ticker_parts(g, cfg, tv=None):
     return out
 
 
+_SPOKEN_WORDS = {"FBS": "F B S", "FCS": "F C S", "II": "2", "III": "3", "MLB": "MLB", "NHL": "NHL"}
+
+
+def spoken_group(sport):
+    """Group name as it should be said: normal capitals (all-caps words can get
+    spelled out letter by letter) except abbreviations; Division II -> 2."""
+    label = SPORT_LABEL[sport]
+    if " " not in label:
+        return label
+    return " ".join(_SPOKEN_WORDS.get(w, w.capitalize().replace("'S", "'s")) for w in label.split())
+
+
 def speech_text(games, cfg, tv=None, updated=None):
     """Read what the ticker shows, in the same order: the Updated time, each
     group name once, then each game with the leading team first (ties keep the
@@ -1567,8 +1592,7 @@ def speech_text(games, cfg, tv=None, updated=None):
         sp = LEAGUE[g["league"]]["sport"]
         if sp != sport:
             sport = sp
-            label = SPORT_LABEL[sp]                   # all-caps words can get spelled out
-            parts.append((label if " " not in label else label.title().replace("'S", "'s")) + ".")
+            parts.append(spoken_group(sp) + ".")
         items = ticker_parts(g, cfg, tv)
         if _num(g["home"]["score"]) > _num(g["away"]["score"]):    # say the team in the lead first
             items[0], items[1] = items[1], items[0]
