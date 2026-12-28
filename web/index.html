@@ -271,7 +271,8 @@ feeds.sort(function (a, b) { return (b.lg.priority - a.lg.priority) || (a.lg.ord
 loadChannels();
 
 // ---- National Weather Service warnings: land warnings only (no watches,
-// advisories, statements or marine warnings), only new ones. When the page
+// advisories, statements or marine warnings), only new ones, and only ones both
+// issued and ending today (this device's date). When the page
 // opens: those issued in the last hour; after that, each new one. Each is shown
 // once; this browser remembers which (so reloading doesn't repeat them).
 var NWS_URL = "https://api.weather.gov/alerts/active?status=actual&message_type=alert";
@@ -309,8 +310,10 @@ function loadWarnings() {
       (d.features || []).forEach(function (f) {
         var p = f.properties || {};
         if (p.messageType !== "Alert" || !isLandWarning(p)) return;
-        var sent = Date.parse(p.sent), ends = Date.parse(p.ends || p.expires);
-        if (isNaN(sent) || sent < warnSince || (!isNaN(ends) && ends < now)) return;
+        var sent = Date.parse(p.sent), ends = Date.parse(p.ends);   // no end = "until further notice"
+        if (isNaN(sent) || isNaN(ends) || sent < warnSince || ends < now) return;
+        var today = new Date().toDateString();                        // issued and ending today only
+        if (new Date(sent).toDateString() !== today || new Date(ends).toDateString() !== today) return;
         out.push({ id: p.id || f.id, event: p.event, sent: sent, ends: ends, text: warningText(p) });
       });
       activeWarnings = out.sort(function (a, b) { return b.sent - a.sent; });   // most recent first
