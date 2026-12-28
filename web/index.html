@@ -272,7 +272,7 @@ loadChannels();
 
 // ---- National Weather Service warnings: land warnings only (no watches,
 // advisories, statements or marine warnings), only new ones, and only ones both
-// issued and ending today (this device's date). When the page
+// issued and ending today in the warned area's local time. When the page
 // opens: those issued in the last hour; after that, each new one. Each is shown
 // once; this browser remembers which (so reloading doesn't repeat them).
 var NWS_URL = "https://api.weather.gov/alerts/active?status=actual&message_type=alert";
@@ -282,6 +282,14 @@ var MARINE = ["Gale Warning", "Storm Warning", "Heavy Freezing Spray Warning", "
 var MARINE_UGC = ["AN", "AM", "GM", "PZ", "PK", "PH", "PM", "PS", "LS", "LM", "LH", "LE", "LO", "SL"];
 var warnSince = Date.now() - 3600e3, activeWarnings = [], warnShown = {};
 try { warnShown = JSON.parse(localStorage.getItem("liveTickerWarningsShown") || "{}") || {}; } catch (e) { warnShown = {}; }
+// NWS times carry the warned area's UTC offset (2026-12-28T10:13:00-08:00 = 10:13AM PST):
+// the date part is the local date there; todayAt() is today's date at that offset.
+function offsetMinutes(s) {
+  var m = /([+-])(\d\d):(\d\d)$/.exec(s || "");
+  return m ? (m[1] === "-" ? -1 : 1) * (+m[2] * 60 + +m[3]) : 0;
+}
+function dateAt(t, off) { return new Date(t + off * 60000).toISOString().slice(0, 10); }
+function todayAt(s) { return dateAt(Date.now(), offsetMinutes(s)); }
 function isLandWarning(p) {
   var ev = p.event || "";
   if (!/Warning$/.test(ev) || MARINE.indexOf(ev) >= 0) return false;
@@ -312,8 +320,9 @@ function loadWarnings() {
         if (p.messageType !== "Alert" || !isLandWarning(p)) return;
         var sent = Date.parse(p.sent), ends = Date.parse(p.ends);   // no end = "until further notice"
         if (isNaN(sent) || isNaN(ends) || sent < warnSince || ends < now) return;
-        var today = new Date().toDateString();                        // issued and ending today only
-        if (new Date(sent).toDateString() !== today || new Date(ends).toDateString() !== today) return;
+        var today = todayAt(p.sent);                                  // issued and ending today, local time there
+        var off = offsetMinutes(p.sent);                               // judge both times on the same local clock
+        if (dateAt(sent, off) !== today || dateAt(ends, off) !== today) return;
         out.push({ id: p.id || f.id, event: p.event, sent: sent, ends: ends, text: warningText(p) });
       });
       activeWarnings = out.sort(function (a, b) { return b.sent - a.sent; });   // most recent first

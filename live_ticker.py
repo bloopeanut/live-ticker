@@ -28,7 +28,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 
 APP_NAME = "Live Ticker"
-VERSION = "1.3.1"
+VERSION = "1.3.2"
 CONFIG_PATH = os.path.join(os.path.expanduser("~"), ".live_ticker.json")
 API = "https://site.api.espn.com/apis/site/v2/sports"
 
@@ -688,8 +688,9 @@ class Feed:
 # Only land WARNINGS (flood, winter storm, high wind, severe thunderstorm,
 # tornado...) - no watches, advisories, statements or marine warnings. Only new
 # warnings ("Alert" messages, not updates or extensions), and only ones that are
-# both issued and end today (your computer's date): no multi-day warnings, none
-# for an upcoming day, none "until further notice". At startup, the ones
+# both issued and end today in the warned area's local time (the same times the
+# NWS text gives, e.g. "until 6:00PM EST"): no multi-day warnings, none for an
+# upcoming day, none "until further notice". At startup, the ones
 # issued in the last hour; after that, each new one as the NWS issues it. Each
 # is shown once on the ticker and read once aloud; that's remembered across
 # restarts in WARNINGS_STATE_PATH.
@@ -713,6 +714,15 @@ def is_land_warning(p):
     if ugc and all(u[:2] in _MARINE_UGC and u[2:3] == "Z" for u in ugc):     # marine zones only
         return False
     return True
+
+
+def _local_dates(sent_s, ends_s):
+    """(issue date, end date, today's date), all in the warned area's local time.
+    NWS times carry the local UTC offset, e.g. 2026-12-28T10:13:00-08:00 for
+    "10:13AM PST"."""
+    sent = datetime.fromisoformat(sent_s.replace("Z", "+00:00"))
+    ends = datetime.fromisoformat(ends_s.replace("Z", "+00:00")).astimezone(sent.tzinfo)   # same clock
+    return sent.date(), ends.date(), datetime.now(sent.tzinfo).date()
 
 
 def _iso_ts(s):
@@ -748,7 +758,7 @@ def chunk_text(text, size=260):
 
 def fetch_warnings(since_ts):
     """Active new land warnings issued since `since_ts` that are issued and end
-    today (local date), most recent first."""
+    today in the warned area's local time, most recent first."""
     req = urllib.request.Request(NWS_ALERTS_URL, headers=NWS_HEADERS)
     with urllib.request.urlopen(req, timeout=30, context=SSL_CTX) as resp:
         raw = resp.read()
@@ -756,7 +766,6 @@ def fetch_warnings(since_ts):
             raw = gzip.decompress(raw)
     data = json.loads(raw.decode("utf-8"))
     now = time.time()
-    today = datetime.now().date()
     out = []
     for f in data.get("features") or []:
         p = f.get("properties") or {}
@@ -766,8 +775,12 @@ def fetch_warnings(since_ts):
         ends = _iso_ts(p.get("ends"))          # when the hazard ends; none = "until further notice"
         if sent is None or ends is None or sent < since_ts or ends < now:
             continue
-        if datetime.fromtimestamp(sent).date() != today or datetime.fromtimestamp(ends).date() != today:
-            continue                           # only warnings issued and ending today
+        try:
+            issued_day, end_day, today = _local_dates(p["sent"], p["ends"])
+        except (TypeError, ValueError):
+            continue
+        if not (issued_day == end_day == today):
+            continue                           # only issued and ending today, in the warned area's time
         out.append({"id": p.get("id") or f.get("id"), "event": p.get("event"), "sent": sent, "ends": ends,
                     "text": warning_text(p)})
     out.sort(key=lambda w: w["sent"], reverse=True)
