@@ -24,6 +24,7 @@
   .card .status { margin-left: 0.1em; }
   .card .dim { margin-left: 0.4em; }
   .card .tv { margin-left: 0.6em; font-size: 0.78em; }
+  .card.cont { border-right: none; padding-right: 0; }
 </style>
 </head>
 <body>
@@ -39,7 +40,8 @@
    by the repo's GitHub Pages workflow).
 
    Options (add to the address):  ?size=6  ?speed=90  ?position=top|middle|bottom
-   ?leagues=college  or  ?leagues=ncaaf,ncaam,nfl   ?tv=0  (hide channels)        */
+   ?leagues=college  or  ?leagues=ncaaf,ncaam,nfl   ?tv=0  (hide channels)
+   ?warnings=0  (hide National Weather Service warnings)                              */
 
 var Q = new URLSearchParams(location.search);
 var API = "https://site.api.espn.com/apis/site/v2/sports";
@@ -115,6 +117,7 @@ var enabled = {};
 })();
 var SPEED_VW = parseFloat(Q.get("speed") || "70");        // like the desktop app's px/s at 1000px wide
 var SHOW_TV = Q.get("tv") !== "0";
+var SHOW_WARNINGS = Q.get("warnings") !== "0";
 if (Q.get("size")) document.documentElement.style.setProperty("--size", parseFloat(Q.get("size")) + "vh");
 document.getElementById("bar").className = ({ top: "top", middle: "middle" })[Q.get("position")] || "bottom";
 
@@ -267,6 +270,66 @@ feeds.sort(function (a, b) { return (b.lg.priority - a.lg.priority) || (a.lg.ord
      .forEach(function (f, i) { setTimeout(function () { poll(f); }, i * 60); });
 loadChannels();
 
+// ---- National Weather Service warnings: land warnings only (no watches,
+// advisories, statements or marine warnings), only new ones. When the page
+// opens: those issued in the last hour; after that, each new one. Each is shown
+// once; this browser remembers which (so reloading doesn't repeat them).
+var NWS_URL = "https://api.weather.gov/alerts/active?status=actual&message_type=alert";
+var MARINE = ["Gale Warning", "Storm Warning", "Heavy Freezing Spray Warning", "Hazardous Seas Warning",
+              "Hurricane Force Wind Warning", "Special Marine Warning", "Small Craft Warning",
+              "Freezing Spray Warning", "Low Water Warning"];
+var MARINE_UGC = ["AN", "AM", "GM", "PZ", "PK", "PH", "PM", "PS", "LS", "LM", "LH", "LE", "LO", "SL"];
+var warnSince = Date.now() - 3600e3, activeWarnings = [], warnShown = {};
+try { warnShown = JSON.parse(localStorage.getItem("liveTickerWarningsShown") || "{}") || {}; } catch (e) { warnShown = {}; }
+function isLandWarning(p) {
+  var ev = p.event || "";
+  if (!/Warning$/.test(ev) || MARINE.indexOf(ev) >= 0) return false;
+  var ugc = (p.geocode || {}).UGC || [];
+  return !(ugc.length && ugc.every(function (u) { return MARINE_UGC.indexOf(u.slice(0, 2)) >= 0 && u.charAt(2) === "Z"; }));
+}
+function warningText(p) {
+  function clean(t) { return (t || "").replace(/^\s*\*\s*/gm, "").split(/\s+/).join(" ").trim(); }
+  return [clean(p.headline), p.areaDesc ? "Areas: " + clean(p.areaDesc) : "", clean(p.description), clean(p.instruction)]
+    .filter(Boolean).map(function (t) { return /[.!?]$/.test(t) ? t : t + "."; }).join(" ");
+}
+function chunkText(text, size) {
+  var out = [], cur = "";
+  text.split(" ").forEach(function (w) {
+    if (cur && cur.length + 1 + w.length > size) { out.push(cur); cur = w; } else cur = cur ? cur + " " + w : w;
+  });
+  if (cur) out.push(cur);
+  return out;
+}
+function loadWarnings() {
+  if (!SHOW_WARNINGS) return;
+  fetch(NWS_URL, { cache: "no-store", headers: { Accept: "application/geo+json" } })
+    .then(function (r) { if (!r.ok) throw new Error(r.status); return r.json(); })
+    .then(function (d) {
+      var now = Date.now(), out = [];
+      (d.features || []).forEach(function (f) {
+        var p = f.properties || {};
+        if (p.messageType !== "Alert" || !isLandWarning(p)) return;
+        var sent = Date.parse(p.sent), ends = Date.parse(p.ends || p.expires);
+        if (isNaN(sent) || sent < warnSince || (!isNaN(ends) && ends < now)) return;
+        out.push({ id: p.id || f.id, event: p.event, sent: sent, ends: ends, text: warningText(p) });
+      });
+      activeWarnings = out.sort(function (a, b) { return b.sent - a.sent; });   // most recent first
+    })
+    .catch(function () {})
+    .then(function () { setTimeout(loadWarnings, 60000); });
+}
+function pendingWarnings() {
+  var now = Date.now();
+  return activeWarnings.filter(function (w) { return !warnShown[w.id] && !(w.ends < now); });
+}
+function markWarningsShown(list) {
+  var cutoff = Date.now() - 7 * 86400e3;
+  list.forEach(function (w) { warnShown[w.id] = w.sent; });
+  Object.keys(warnShown).forEach(function (k) { if (warnShown[k] < cutoff) delete warnShown[k]; });
+  try { localStorage.setItem("liveTickerWarningsShown", JSON.stringify(warnShown)); } catch (e) {}
+}
+loadWarnings();
+
 function snapshot() {
   var merged = {};
   // A game between two divisions (e.g. FCS at FBS) is in both divisions' feeds:
@@ -288,7 +351,7 @@ function fmtTime(t) {
 // ---- crawl
 var track = document.getElementById("track"), crawl = document.getElementById("crawl");
 var cards = [], games = [], byId = {}, seenVersion = -1, x = 0, cursor = null, tailSport = null, needMarker = true;
-var MARKER = "__marker__", HEADER = "__hdr__:";
+var MARKER = "__marker__", HEADER = "__hdr__:", WARN = "__warn__:", warnHtml = {}, warnSeq = 0;
 
 function esc(s) { return String(s).replace(/[&<>"]/g, function (c) { return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]; }); }
 function channel(g) {
@@ -312,12 +375,29 @@ function cardHtml(gid) {
   if (gid === MARKER) return "<span>Updated " + fmtTime(lastRefresh()) + "</span>" +
                               (games.length ? "" : '<span class="dim">No games in progress</span>');
   if (gid.indexOf(HEADER) === 0) return "<span>" + esc(SPORT_LABEL[gid.slice(HEADER.length)]) + "</span>";
+  if (gid.indexOf(WARN) === 0) return warnHtml[gid];
   return gameHtml(byId[gid]);
 }
-function addCard(gid) {
-  var el = document.createElement("div"); el.className = "card"; el.innerHTML = cardHtml(gid);
+function addCard(gid, cont) {
+  var el = document.createElement("div"); el.className = cont ? "card cont" : "card"; el.innerHTML = cardHtml(gid);
   track.appendChild(el);
   var c = { gid: gid, el: el, html: el.innerHTML, w: el.offsetWidth }; cards.push(c); return c;
+}
+// Put every not-yet-shown warning on the crawl (once each), right after the "Updated" marker.
+function appendWarnings() {
+  var pend = SHOW_WARNINGS ? pendingWarnings() : [], added = 0;
+  if (!pend.length) return 0;
+  function add(html, cont) { var gid = WARN + (++warnSeq); warnHtml[gid] = html; added += addCard(gid, cont).w; }
+  add("<span>WEATHER WARNINGS</span>", false);
+  pend.forEach(function (w) {
+    var pieces = chunkText(w.text, 260);
+    pieces.forEach(function (piece, i) {
+      add((i === 0 ? "<span>" + esc(w.event.toUpperCase()) + "</span>" : "") + "<span>" + esc(piece) + "</span>",
+          i < pieces.length - 1);
+    });
+  });
+  markWarningsShown(pend);
+  return added;
 }
 function nextGid() {
   if (needMarker || !games.length) { needMarker = false; cursor = null; return MARKER; }
@@ -351,14 +431,21 @@ function frame(now) {
     started = true; applyData();
   }
   x -= SPEED_VW * (width / 1000) * dt;
-  while (cards.length && x + cards[0].w < 0) { x += cards[0].w; track.removeChild(cards.shift().el); }
+  while (cards.length && x + cards[0].w < 0) {
+    var gone = cards.shift(); x += gone.w; track.removeChild(gone.el); delete warnHtml[gone.gid];
+  }
   var tail = x; cards.forEach(function (c) { tail += c.w; });
   var guard = 0;
   while (tail < width + 40 && guard++ < 50) {
     var gid = nextGid();
-    if (gid === MARKER && cards.length === 1 && cards[0].gid === MARKER) break;
-    if (gid === MARKER) tailSport = null;
-    else {
+    if (gid === MARKER && !games.length && !pendingWarnings().length &&
+        cards.some(function (c) { return c.gid === MARKER; })) break;   // no games: one marker, not tiled
+    if (gid === MARKER) {
+      tailSport = null;
+      tail += addCard(gid).w;
+      tail += appendWarnings();                    // new weather warnings start the loop
+      continue;
+    } else {
       var sp = LEAGUE[byId[gid].league].sport;
       if (sp !== tailSport) { tailSport = sp; tail += addCard(HEADER + sp).w; }
     }

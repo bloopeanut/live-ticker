@@ -28,7 +28,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 
 APP_NAME = "Live Ticker"
-VERSION = "1.2.0"
+VERSION = "1.3.0"
 CONFIG_PATH = os.path.join(os.path.expanduser("~"), ".live_ticker.json")
 API = "https://site.api.espn.com/apis/site/v2/sports"
 
@@ -132,6 +132,7 @@ DEFAULTS = {
     "live_poll": 6,              # seconds, everything else while live
     "bypass_cache": True,        # ask ESPN's CDN for a fresh copy every poll
     "show_tv": True,             # TV / streaming channel after each score
+    "show_warnings": True,       # NWS weather warnings at the start of the ticker
     "speak": False,              # read the scores aloud every 15 minutes
     "speak_minutes": 15,
     "speech_over_apps": 12,      # Windows: speech this many dB louder than other apps while reading (0 = off)
@@ -681,6 +682,151 @@ class Feed:
         return out
 
 
+# --------------------------------------------------------------------------
+# National Weather Service warnings
+# --------------------------------------------------------------------------
+# Only land WARNINGS (flood, winter storm, high wind, severe thunderstorm,
+# tornado...) - no watches, advisories, statements or marine warnings. Only new
+# warnings ("Alert" messages, not updates or extensions). At startup, the ones
+# issued in the last hour; after that, each new one as the NWS issues it. Each
+# is shown once on the ticker and read once aloud; that's remembered across
+# restarts in WARNINGS_STATE_PATH.
+NWS_ALERTS_URL = "https://api.weather.gov/alerts/active?status=actual&message_type=alert"
+NWS_HEADERS = {"User-Agent": "LiveTicker/%s (github.com/bloopeanut/live-ticker)" % VERSION,
+               "Accept": "application/geo+json"}
+WARNINGS_STATE_PATH = os.path.join(os.path.expanduser("~"), ".live_ticker_warnings.json")
+WARNING_POLL = 60                 # seconds between checks
+WARNING_LOOKBACK = 3600           # at startup, include warnings issued in the last hour
+MARINE_WARNINGS = {"Gale Warning", "Storm Warning", "Heavy Freezing Spray Warning", "Hazardous Seas Warning",
+                   "Hurricane Force Wind Warning", "Special Marine Warning", "Small Craft Warning",
+                   "Freezing Spray Warning", "Low Water Warning"}
+_MARINE_UGC = ("AN", "AM", "GM", "PZ", "PK", "PH", "PM", "PS", "LS", "LM", "LH", "LE", "LO", "SL")
+
+
+def is_land_warning(p):
+    ev = p.get("event") or ""
+    if not ev.endswith("Warning") or ev in MARINE_WARNINGS:
+        return False
+    ugc = (p.get("geocode") or {}).get("UGC") or []
+    if ugc and all(u[:2] in _MARINE_UGC and u[2:3] == "Z" for u in ugc):     # marine zones only
+        return False
+    return True
+
+
+def _iso_ts(s):
+    try:
+        return datetime.fromisoformat((s or "").replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def warning_text(p):
+    """The full NWS text of a warning on one line: headline, areas, details, what to do."""
+    def clean(t):
+        t = re.sub(r"(?m)^\s*\*\s*", "", t or "")             # "* WHAT..." bullets
+        return " ".join(t.split())
+    parts = [clean(p.get("headline")), "Areas: " + clean(p.get("areaDesc")) if p.get("areaDesc") else "",
+             clean(p.get("description")), clean(p.get("instruction"))]
+    return " ".join(x if x.endswith((".", "!", "?")) else x + "." for x in parts if x)
+
+
+def chunk_text(text, size=260):
+    """Split long text at spaces into pieces of about `size` characters."""
+    out, cur = [], ""
+    for w in text.split(" "):
+        if cur and len(cur) + 1 + len(w) > size:
+            out.append(cur)
+            cur = w
+        else:
+            cur = (cur + " " + w) if cur else w
+    if cur:
+        out.append(cur)
+    return out
+
+
+def fetch_warnings(since_ts):
+    """Active new land warnings issued since `since_ts`, most recent first."""
+    req = urllib.request.Request(NWS_ALERTS_URL, headers=NWS_HEADERS)
+    with urllib.request.urlopen(req, timeout=30, context=SSL_CTX) as resp:
+        raw = resp.read()
+        if resp.headers.get("Content-Encoding", "").lower() == "gzip" or raw[:2] == b"\x1f\x8b":
+            raw = gzip.decompress(raw)
+    data = json.loads(raw.decode("utf-8"))
+    now = time.time()
+    out = []
+    for f in data.get("features") or []:
+        p = f.get("properties") or {}
+        if p.get("messageType") != "Alert" or not is_land_warning(p):
+            continue
+        sent = _iso_ts(p.get("sent"))
+        ends = _iso_ts(p.get("ends") or p.get("expires"))
+        if sent is None or sent < since_ts or (ends and ends < now):
+            continue
+        out.append({"id": p.get("id") or f.get("id"), "event": p.get("event"), "sent": sent, "ends": ends,
+                    "text": warning_text(p)})
+    out.sort(key=lambda w: w["sent"], reverse=True)
+    return out
+
+
+class WarningFeed:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.since = time.time() - WARNING_LOOKBACK
+        self.active = {}               # id -> warning
+        self.ok_at = 0.0
+        self.state = {"shown": {}, "spoken": {}}
+        try:
+            with open(WARNINGS_STATE_PATH, encoding="utf-8") as f:
+                st = json.load(f)
+            for k in ("shown", "spoken"):
+                if isinstance(st.get(k), dict):
+                    self.state[k] = st[k]
+        except (OSError, ValueError):
+            pass
+
+    def poll(self):
+        try:
+            found = fetch_warnings(self.since)
+        except Exception as e:
+            log("weather warnings: %r" % e)
+            return False
+        with self.lock:
+            self.active = {w["id"]: w for w in found}
+            self.ok_at = time.time()
+        return True
+
+    def _pending(self, kind):
+        now = time.time()
+        with self.lock:
+            return [w for w in sorted(self.active.values(), key=lambda w: w["sent"], reverse=True)
+                    if w["id"] not in self.state[kind] and not (w["ends"] and w["ends"] < now)]
+
+    def pending_ticker(self):
+        return self._pending("shown")
+
+    def pending_speech(self):
+        # Only recent ones: turning speech on later doesn't read a long backlog.
+        return [w for w in self._pending("spoken") if w["sent"] >= time.time() - WARNING_LOOKBACK]
+
+    def mark(self, kind, warnings):
+        if not warnings:
+            return
+        with self.lock:
+            for w in warnings:
+                self.state[kind][w["id"]] = w["sent"]
+            cutoff = time.time() - 7 * 86400
+            for k in ("shown", "spoken"):
+                self.state[k] = {i: t for i, t in self.state[k].items() if t >= cutoff}
+            snap = json.loads(json.dumps(self.state))
+        try:
+            tmp = WARNINGS_STATE_PATH + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(snap, f)
+            os.replace(tmp, WARNINGS_STATE_PATH)
+        except OSError:
+            pass
+
+
 class DataHub:
     def __init__(self, cfg):
         self.cfg = cfg
@@ -694,11 +840,19 @@ class DataHub:
                 self.feeds.append(Feed(lg, grp))
         self.pool = ThreadPoolExecutor(max_workers=8)
         self.tv = TvGuide(cfg)
+        self.warnings = WarningFeed()
 
     def start(self):
         threading.Thread(target=refresh_shared_cities, daemon=True).start()
         threading.Thread(target=self._tv_loop, daemon=True).start()
+        threading.Thread(target=self._warning_loop, daemon=True).start()
         threading.Thread(target=self._loop, daemon=True).start()
+
+    def _warning_loop(self):
+        while self.running:
+            if self.cfg.get("show_warnings", True):
+                self.warnings.poll()
+            time.sleep(WARNING_POLL)
 
     def _tv_loop(self):
         while self.running:
@@ -933,6 +1087,7 @@ class Card:
 class TickerApp:
     MARKER = "__marker__"
     HEADER = "__hdr__:"
+    WARN = "__warn__:"
 
     def __init__(self):
         if sys.platform == "win32":
@@ -991,6 +1146,8 @@ class TickerApp:
         self.tail_sport = None
         self.need_marker = True
         self.t_start = time.monotonic()
+        self.warn_cards = {}            # warning card id -> (segments, draw separator after it)
+        self.warn_seq = 0
 
         self._bind()
         self._build_menu()
@@ -1117,6 +1274,9 @@ class TickerApp:
         dp.add_radiobutton(label="Abbreviations (OSU)", variable=self.v_names, value="abbr", command=self._names)
         dp.add_separator()
         self.v_tv = tk.BooleanVar(value=self.cfg.get("show_tv", True))
+        self.v_warn = tk.BooleanVar(value=self.cfg.get("show_warnings", True))
+        dp.add_checkbutton(label="Show weather warnings", variable=self.v_warn,
+                           command=lambda: self._set("show_warnings", self.v_warn.get()))
         dp.add_checkbutton(label="Show TV / streaming channel", variable=self.v_tv, command=self._show_tv)
         self.v_sit = tk.BooleanVar(value=self.cfg["show_situation"])
         dp.add_checkbutton(label="Show outs & runners (baseball/softball)", variable=self.v_sit, command=self._situation)
@@ -1261,9 +1421,11 @@ class TickerApp:
         if self.cfg.get("speak") and time.time() >= self.speak_due and not self.speaking:
             self.speak_due = time.time() + 60 * float(self.cfg.get("speak_minutes", 15))
             games = list(self.games)
-            if games:
+            warns = self.hub.warnings.pending_speech() if self.cfg.get("show_warnings", True) else []
+            if games or warns:
                 self.speaking = True
-                text = speech_text(games, self.cfg, self.hub.tv, self.hub.last_refresh())
+                text = speech_text(games, self.cfg, self.hub.tv, self.hub.last_refresh(), warns)
+                self.hub.warnings.mark("spoken", warns)          # each warning is read once
 
                 def run():
                     try:
@@ -1415,8 +1577,11 @@ class TickerApp:
         card = Card(tag, gid, x)
         tags = (tag, "scroll")
         card.bg = cv.create_rectangle(x, 0, x, self.h, fill="", outline="", tags=tags)
+        sep = True
         if gid == self.MARKER:
             segs = self._marker_segments()
+        elif gid.startswith(self.WARN):
+            segs, sep = self.warn_cards[gid]
         elif gid.startswith(self.HEADER):
             segs = self._header_segments(gid[len(self.HEADER):])
         else:
@@ -1431,9 +1596,10 @@ class TickerApp:
                 kind, text, color, gap = s
                 t = cv.create_text(cx, ymid, anchor="w", text=text, font=self.fonts[kind], fill=color, tags=tags)
                 cx = cv.bbox(t)[2] + gap
-        cx += 14
-        cv.create_line(cx, 6, cx, self.h - 6, fill=SEP_FG, width=2, tags=tags)
-        cx += 2
+        if sep:
+            cx += 14
+            cv.create_line(cx, 6, cx, self.h - 6, fill=SEP_FG, width=2, tags=tags)
+            cx += 2
         card.w = cx - x
         cv.coords(card.bg, x, 0, cx, self.h)
         return card
@@ -1477,9 +1643,38 @@ class TickerApp:
         self.cursor = (g["id"], sort_key(g))
         return g["id"]
 
+    def _warnings_waiting(self):
+        return bool(self.cfg.get("show_warnings", True) and self.hub.warnings.pending_ticker())
+
+    def _append_warnings(self, x):
+        """Put every not-yet-shown warning on the crawl (once each) and mark it shown."""
+        if not self.cfg.get("show_warnings", True):
+            return x
+        pending = self.hub.warnings.pending_ticker()
+        if not pending:
+            return x
+
+        def add(segs, sep):
+            nonlocal x
+            self.warn_seq += 1
+            gid = "%s%d" % (self.WARN, self.warn_seq)
+            self.warn_cards[gid] = (segs, sep)
+            card = self._draw(x, gid)
+            self.cards.append(card)
+            x += card.w
+        add([("pill", "WEATHER WARNINGS", None)], True)
+        for w in pending:
+            pieces = chunk_text(w["text"])
+            for i, piece in enumerate(pieces):
+                segs = ([("pill", w["event"].upper(), None)] if i == 0 else []) + [("name", piece, NAME_FG, 0)]
+                add(segs, i == len(pieces) - 1)
+        self.hub.warnings.mark("shown", pending)
+        return x
+
     def _reset_crawl(self):
         self.canvas.delete("all")
         self.cards = []
+        self.warn_cards = {}
         self.cursor = None
         self.tail_sport = None
         self.need_marker = True
@@ -1498,7 +1693,9 @@ class TickerApp:
                 for c in self.cards:
                     c.x -= dx
         while self.cards and self.cards[0].x + self.cards[0].w < 0:
-            self.canvas.delete(self.cards.pop(0).tag)
+            gone = self.cards.pop(0)
+            self.canvas.delete(gone.tag)
+            self.warn_cards.pop(gone.gid, None)
         width = self.canvas.winfo_width() or self.root.winfo_width()
         if not self.started:
             # Wait for the first college football/basketball poll (or 6 s), then fill the bar at once.
@@ -1513,10 +1710,17 @@ class TickerApp:
         guard = 0
         while tail < width + 40 and guard < 50:
             gid = self._next_gid()
-            if gid == self.MARKER and self.cards and self.cards[-1].gid == self.MARKER and len(self.cards) == 1:
-                break   # only the "no games" marker: don't tile it
+            if gid == self.MARKER and not self.games and any(c.gid == self.MARKER for c in self.cards) \
+                    and not self._warnings_waiting():
+                break   # no games: one "Updated" marker on screen, don't tile it
             if gid == self.MARKER:
                 self.tail_sport = None
+                card = self._draw(tail, gid)
+                self.cards.append(card)
+                tail += card.w
+                tail = self._append_warnings(tail)          # new weather warnings start the loop
+                guard += 1
+                continue
             else:
                 sport = LEAGUE[self.by_id[gid]["league"]]["sport"]
                 if sport != self.tail_sport:      # sport header, BottomLine style
@@ -1582,11 +1786,20 @@ def spoken_group(sport):
     return " ".join(_SPOKEN_WORDS.get(w, w.capitalize().replace("'S", "'s")) for w in label.split())
 
 
-def speech_text(games, cfg, tv=None, updated=None):
-    """Read what the ticker shows, in the same order: the Updated time, each
-    group name once, then each game with the leading team first (ties keep the
-    ticker's order). Commas and periods only add pauses."""
+def spoken_warning(w):
+    """A warning's text as it should be read: NWS '...' separators become pauses."""
+    t = re.sub(r"\.\.\.+", ", ", w["text"])
+    return "%s. %s" % (w["event"], t)
+
+
+def speech_text(games, cfg, tv=None, updated=None, warnings=()):
+    """Read what the ticker shows, in the same order: the Updated time, any new
+    weather warnings, each group name once, then each game with the leading
+    team first (ties keep the ticker's order). Commas and periods only add pauses."""
     parts = ["Updated %s." % fmt_time(updated or time.time())]
+    if warnings:
+        parts.append("Weather warnings.")
+        parts += [spoken_warning(w) for w in warnings]
     sport = None
     for g in games:
         sp = LEAGUE[g["league"]]["sport"]
@@ -2029,7 +2242,7 @@ def _team_label(g, side):
     return ("#%d " % t["rank"] if t["rank"] else "") + display_name(g["league"], t)
 
 
-def write_html(path, games, updated, tv=None):
+def write_html(path, games, updated, tv=None, warnings=()):
     """Save the --once results as a simple, self-contained HTML page."""
     import html
     esc = html.escape
@@ -2049,6 +2262,10 @@ def write_html(path, games, updated, tv=None):
                esc(status), esc(tv.channel(g) if tv else g.get("espn_tv", ""))))
     if not rows:
         rows.append('<tr><td colspan="6" class="none">No games in progress</td></tr>')
+    warn_html = ""
+    if warnings:
+        warn_html = '<h2>Weather warnings</h2>\n' + "\n".join(
+            '<div class="warn"><b>%s</b> %s</div>' % (esc(w["event"].upper()), esc(w["text"])) for w in warnings)
     stamp = datetime.fromtimestamp(updated).strftime("%A, %B %d, %Y \u00b7 %I:%M:%S %p") if updated else "never"
     page = """<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
@@ -2064,15 +2281,19 @@ def write_html(path, games, updated, tv=None):
   td.score {{ font-weight:700; text-align:right; padding-right:22px; font-variant-numeric:tabular-nums; }}
   td.status, td.tv {{ color:#bbb; }}
   td.none {{ color:#bbb; padding-top:12px; }}
+  h2 {{ font-size:16px; margin:18px 0 6px; letter-spacing:.04em; }}
+  .warn {{ max-width:70em; margin:0 0 12px; line-height:1.45; }}
 </style></head>
 <body>
 <h1>Live Scores</h1>
 <p class="updated">Updated {stamp} &middot; {count} game{plural} in progress</p>
+{warn_html}
 <table>
 {rows}
 </table>
 </body></html>
 """.format(stamp=esc(stamp.replace(" 0", " ")), count=len(games), plural="" if len(games) == 1 else "s",
+           warn_html=warn_html,
            rows="\n".join(rows))
     with open(path, "w", encoding="utf-8") as f:
         f.write(page)
@@ -2092,7 +2313,19 @@ def print_once(html_path="live_scores.html"):
         guide.result()
     _, games = hub.snapshot()
     updated = hub.last_refresh()
+    warns = []
+    if cfg.get("show_warnings", True):
+        try:
+            warns = fetch_warnings(time.time() - WARNING_LOOKBACK)      # a snapshot: doesn't mark anything shown
+        except Exception as e:
+            print("(could not reach the National Weather Service: %s)" % e)
     print("Updated %s  -  %d game%s in progress" % (fmt_time(updated), len(games), "" if len(games) == 1 else "s"))
+    if warns:
+        import textwrap
+        print("\nWEATHER WARNINGS (issued in the last hour)")
+        for w in warns:
+            print("\n  %s" % w["event"].upper())
+            print(textwrap.fill(w["text"], width=100, initial_indent="  ", subsequent_indent="  "))
     sport = None
     for g in games:
         if LEAGUE[g["league"]]["sport"] != sport:
@@ -2110,7 +2343,7 @@ def print_once(html_path="live_scores.html"):
     errs = [f.key for f in feeds if f.errors]
     if errs:
         print("\n(could not reach: %s)" % ", ".join(errs))
-    write_html(html_path, games, updated, hub.tv if cfg.get("show_tv", True) else None)
+    write_html(html_path, games, updated, hub.tv if cfg.get("show_tv", True) else None, warns)
     print("\nSaved %s" % os.path.abspath(html_path))
 
 
@@ -2197,10 +2430,11 @@ def main():
         list(pool.map(hub._run, [f for f in hub.feeds if cfg["enabled"].get(f.lg["key"], True)]))
         guide.result()
         games = hub.snapshot()[1]
-        if not games:
-            print("No games in progress - nothing to read.")
+        warns = fetch_warnings(time.time() - WARNING_LOOKBACK) if cfg.get("show_warnings", True) else []
+        if not games and not warns:
+            print("No games in progress and no new warnings - nothing to read.")
             return
-        text = speech_text(games, cfg, hub.tv, hub.last_refresh())
+        text = speech_text(games, cfg, hub.tv, hub.last_refresh(), warns)
         print(text)
         if "--silent" not in sys.argv:
             speak(text, 0, int(cfg.get("speech_over_apps", 12)))
